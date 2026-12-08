@@ -1,7 +1,15 @@
 // Serialize note mutations so concurrent pages never overwrite unrelated notes.
 let operations = Promise.resolve();
+let sessionOperations = Promise.resolve();
 const selectionMenuId = 'webpad-new-note-from-selection';
 const currentNoteMenuId = 'webpad-append-selection';
+const extensionOrigin = `chrome-extension://${chrome.runtime.id}`;
+const notebookTypes = new Set(['webpad:load', 'webpad:create', 'webpad:save', 'webpad:append', 'webpad:rename', 'webpad:delete']);
+const views = new Set(['open', 'minimized', 'closed']);
+
+// Content scripts share a renderer process with the website, so only extension pages may read notes.
+chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+  .catch(error => console.error('Webpad could not restrict note storage to extension pages.', error));
 
 function newNote(notes, text = '') {
   let number = 1;
@@ -97,46 +105,192 @@ function queueNotebook(message) {
   return operations;
 }
 
+function withSession(task) {
+  const run = () => task();
+  sessionOperations = sessionOperations.then(run, run);
+  return sessionOperations;
+}
+
+function isShell(sender) {
+  return sender.id === chrome.runtime.id && Number.isInteger(sender.tab?.id) &&
+    sender.frameId === 0 && sender.origin !== extensionOrigin;
+}
+
+function isEditorPage(sender) {
+  if (sender.id !== chrome.runtime.id || sender.origin !== extensionOrigin || typeof sender.url !== 'string') return false;
+  try {
+    return new URL(sender.url).pathname === '/editor.html';
+  } catch {
+    return false;
+  }
+}
+
+// Webpages can embed editor.html, so an embedded editor is trusted only after presenting a shell-issued grant.
+async function isTrustedEditor(sender) {
+  if (!isEditorPage(sender)) return false;
+  if (sender.tab) {
+    if (sender.frameId === 0) return true;
+    const { webpadEditors = {} } = await chrome.storage.session.get('webpadEditors');
+    return Object.hasOwn(webpadEditors, sender.documentId) && webpadEditors[sender.documentId].tabId === sender.tab.id;
+  }
+  const contexts = await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'], documentIds: [sender.documentId] });
+  return contexts.length > 0;
+}
+
+function issueGrant(tabId) {
+  return withSession(async () => {
+    const { webpadGrants = {} } = await chrome.storage.session.get('webpadGrants');
+    const now = Date.now();
+    for (const [grant, entry] of Object.entries(webpadGrants)) {
+      if (entry.expires <= now) delete webpadGrants[grant];
+    }
+    const grant = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    webpadGrants[grant] = { tabId, expires: now + 60000 };
+    await chrome.storage.session.set({ webpadGrants });
+    return grant;
+  });
+}
+
+function authorizeEditor(grant, sender) {
+  return withSession(async () => {
+    const data = await chrome.storage.session.get(['webpadGrants', 'webpadEditors', 'webpadTabEditors']);
+    const grants = data.webpadGrants || {};
+    const valid = typeof grant === 'string' && /^[0-9a-f]{32}$/.test(grant) && Object.hasOwn(grants, grant);
+    const entry = valid ? grants[grant] : null;
+    if (entry) delete grants[grant];
+    if (!entry || entry.expires <= Date.now() || entry.tabId !== sender.tab.id || typeof sender.documentId !== 'string') {
+      if (entry) await chrome.storage.session.set({ webpadGrants: grants });
+      throw new Error('This notepad was not opened by Webpad.');
+    }
+    const editors = data.webpadEditors || {};
+    const tabEditors = data.webpadTabEditors || {};
+    delete editors[tabEditors[sender.tab.id]];
+    editors[sender.documentId] = { tabId: sender.tab.id };
+    tabEditors[sender.tab.id] = sender.documentId;
+    await chrome.storage.session.set({ webpadGrants: grants, webpadEditors: editors, webpadTabEditors: tabEditors });
+  });
+}
+
+function validLayout(layout) {
+  return Boolean(layout) && typeof layout === 'object' &&
+    ['left', 'top', 'width', 'height'].every(key => Number.isFinite(layout[key]) && Math.abs(layout[key]) <= 100000);
+}
+
+async function loadShellState() {
+  const data = await chrome.storage.local.get(['webpadView', 'webpadLayout']);
+  return {
+    view: views.has(data.webpadView) ? data.webpadView : 'minimized',
+    layout: validLayout(data.webpadLayout) ? data.webpadLayout : null
+  };
+}
+
+async function saveShellState(message) {
+  const update = {};
+  if (message.view !== undefined) {
+    if (!views.has(message.view)) throw new Error('Invalid view.');
+    update.webpadView = message.view;
+  }
+  if (message.layout !== undefined) {
+    if (!validLayout(message.layout)) throw new Error('Invalid layout.');
+    const { left, top, width, height } = message.layout;
+    update.webpadLayout = { left, top, width, height };
+  }
+  if (!Object.keys(update).length) throw new Error('Nothing to save.');
+  await chrome.storage.local.set(update);
+  return {};
+}
+
+function forbidden() {
+  const error = new Error('This part of the page cannot access Webpad notes.');
+  error.code = 'FORBIDDEN';
+  return Promise.reject(error);
+}
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id ||
-      !['webpad:load', 'webpad:create', 'webpad:save', 'webpad:append', 'webpad:rename', 'webpad:delete'].includes(message?.type)) return;
-  queueNotebook(message).then(
+  if (sender.id !== chrome.runtime.id) return;
+  const type = message?.type;
+  let task;
+  if (notebookTypes.has(type)) {
+    task = isTrustedEditor(sender).then(trusted => trusted ? queueNotebook(message) : forbidden());
+  } else if (type === 'webpad:authorize') {
+    task = isEditorPage(sender) && sender.tab && sender.frameId !== 0
+      ? authorizeEditor(message.grant, sender).then(() => ({})) : forbidden();
+  } else if (type === 'webpad:grant') {
+    task = isShell(sender) ? issueGrant(sender.tab.id).then(grant => ({ grant })) : forbidden();
+  } else if (type === 'webpad:shell-load') {
+    task = isShell(sender) ? loadShellState() : forbidden();
+  } else if (type === 'webpad:shell-save') {
+    task = isShell(sender) ? saveShellState(message) : forbidden();
+  } else if (type === 'webpad:open-panel') {
+    // Opening the side panel requires the user's click, so it must not wait on other work.
+    task = isShell(sender) ? chrome.sidePanel.open({ windowId: sender.tab.windowId }).then(() => ({})) : forbidden();
+  } else {
+    return;
+  }
+  task.then(
     result => respond({ ok: true, ...result }),
     error => {
-      console.error('Webpad could not update notes.', error);
+      if (error.code === 'FORBIDDEN') console.warn(`Webpad rejected an unauthorized ${type} request.`);
+      else console.error('Webpad could not complete a request.', error);
       respond({ ok: false, error: error.message, code: error.code });
     }
   );
   return true;
 });
 
-async function ensureNotepad(tabId) {
-  const [context] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: () => Boolean(globalThis.__webpadMounted)
-  });
-  if (!context?.result) {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['vendor/markdown-it.min.js', 'markdown.js', 'content.js']
-    });
-  }
-}
+chrome.tabs.onRemoved.addListener(tabId => {
+  withSession(async () => {
+    const data = await chrome.storage.session.get(['webpadEditors', 'webpadTabEditors']);
+    const editors = data.webpadEditors || {};
+    const tabEditors = data.webpadTabEditors || {};
+    for (const [documentId, entry] of Object.entries(editors)) {
+      if (entry.tabId === tabId) delete editors[documentId];
+    }
+    delete tabEditors[tabId];
+    await chrome.storage.session.set({ webpadEditors: editors, webpadTabEditors: tabEditors });
+  }).catch(error => console.error('Webpad could not clean up a closed tab.', error));
+});
 
-async function sendToNotepad(tabId, message) {
-  await ensureNotepad(tabId);
-  await deliverToNotepad(tabId, message);
-}
-
-async function deliverToNotepad(tabId, message) {
-  const result = await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
+function confirmed(result) {
   if (!result?.ok) {
     const error = new Error(result?.error || 'Webpad did not confirm the action. Check the note before retrying.');
     error.retained = result?.retained === true;
     throw error;
   }
+}
+
+async function ensureShell(tabId) {
+  const [context] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => Boolean(globalThis.__webpadMounted)
+  });
+  if (!context?.result) {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+  }
+}
+
+async function clearTabError(tabId) {
   await chrome.action.setBadgeText({ tabId, text: '' });
   await chrome.action.setTitle({ tabId, title: 'Show or hide Webpad' });
+}
+
+async function sendToShell(tabId, message) {
+  await ensureShell(tabId);
+  confirmed(await chrome.tabs.sendMessage(tabId, message, { frameId: 0 }));
+}
+
+// Captured text goes straight to the verified editor document, never through the page shell.
+async function prepareEditor(tabId) {
+  await sendToShell(tabId, { type: 'webpad:prepare' });
+  const { webpadTabEditors = {} } = await chrome.storage.session.get('webpadTabEditors');
+  const documentId = webpadTabEditors[tabId];
+  if (typeof documentId !== 'string') throw new Error('Webpad could not verify its notepad on this page.');
+  return documentId;
+}
+
+async function deliverToEditor(tabId, documentId, message) {
+  confirmed(await chrome.tabs.sendMessage(tabId, message, { documentId }));
+  await clearTabError(tabId);
 }
 
 async function showTabError(tabId, title) {
@@ -145,13 +299,28 @@ async function showTabError(tabId, title) {
   await chrome.action.setTitle({ tabId, title });
 }
 
-chrome.action.onClicked.addListener(async (tab) => {
+function canHostWebpad(url) {
+  return typeof url === 'string' && /^(https?|file):/i.test(url) &&
+    !/^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)([/?#]|$)/i.test(url);
+}
+
+chrome.action.onClicked.addListener(async tab => {
   if (!tab.id) return;
+  if (!canHostWebpad(tab.url)) {
+    try {
+      await chrome.sidePanel.open({ windowId: tab.windowId });
+    } catch (error) {
+      console.warn('Webpad could not open the side panel.', error);
+      await showTabError(tab.id, 'Webpad cannot open on this page. Open it from Chrome\u2019s side panel menu.');
+    }
+    return;
+  }
   try {
-    await sendToNotepad(tab.id, { type: 'webpad:toggle' });
+    await sendToShell(tab.id, { type: 'webpad:toggle' });
+    await clearTabError(tab.id);
   } catch (error) {
     console.warn('Webpad is unavailable on this page.', error);
-    await showTabError(tab.id, 'Webpad cannot run on this page. Open a regular website. For local files, enable "Allow access to file URLs" in extension settings.');
+    await showTabError(tab.id, 'Webpad cannot run on this page. Open your notes from Chrome\u2019s side panel menu. For local files, enable "Allow access to file URLs" in extension settings.');
   }
 });
 
@@ -194,16 +363,15 @@ async function captureSelection(info, tab) {
       throw new Error('No selected text was provided.');
     }
     if (append) {
-      let available = false;
+      let documentId;
       try {
-        await ensureNotepad(tab.id);
-        available = true;
+        documentId = await prepareEditor(tab.id);
       } catch (error) {
         console.warn('Webpad cannot display here; appending to the last selected saved note.', error);
       }
-      if (available) {
+      if (documentId) {
         currentNoteRequestSent = true;
-        await deliverToNotepad(tab.id, { type: 'webpad:append-selection', text: info.selectionText });
+        await deliverToEditor(tab.id, documentId, { type: 'webpad:append-selection', text: info.selectionText });
         return;
       }
     }
@@ -212,17 +380,18 @@ async function captureSelection(info, tab) {
     });
     saved = true;
     if (append) {
-      await showTabError(tab.id, 'Selection appended to the last selected note. Webpad cannot open on this page; open it on a regular website to view the note.');
+      await showTabError(tab.id, 'Selection appended to the last selected note. Webpad cannot open on this page; open it on a regular website or in the side panel to view the note.');
       return;
     }
-    await sendToNotepad(tab.id, {
+    const documentId = await prepareEditor(tab.id);
+    await deliverToEditor(tab.id, documentId, {
       type: 'webpad:open-note', noteId: result.noteId, notebook: result.notebook
     });
   } catch (error) {
     console.error(saved ? 'Webpad saved the selection but could not display it.' : 'Webpad could not save the selection.', error);
     let title = 'Could not save the selection. Please try again; your existing notes are unchanged.';
     if (saved) {
-      title = 'Selection saved as a new note. Webpad could not open on this page; open it on a regular website to view the note.';
+      title = 'Selection saved as a new note. Webpad could not open on this page; open it on a regular website or in the side panel to view the note.';
     } else if (error.retained) {
       title = 'Could not save the selection. Appended text is kept as an unsaved draft in Webpad; use Retry or copy it.';
     } else if (currentNoteRequestSent) {

@@ -8,10 +8,12 @@ No account, server, or build step required.
 
 ## Features
 
-- **Floating notepad:** drag the header to move it and resize it from the bottom-right corner. Position and size are remembered.
+- **Floating notepad:** drag the header to move it and resize it from the grip in the bottom-right corner. Position and size are remembered.
 - **Multiple notes:** create separate note tabs, rename them, and delete them with confirmation.
 - **Markdown preview:** switch between editable Markdown and a formatted preview with headings, emphasis, lists, links, quotes, code, strikethrough, and tables.
 - **Save selected text:** select text on a website, right-click **Send to Webpad**, and append it to the **Current note** or create a **New note**.
+- **Side panel:** open your notes in Chrome's side panel, including on pages where extensions cannot run.
+- **Isolated from websites:** your notes live in an isolated extension frame. Websites cannot read your notes or see what you type into Webpad.
 - **Automatic local saving:** saved notes are available across websites, browser tabs, and browser restarts in the same Chrome profile.
 - **One-click copying:** copy the current note's original text, including Markdown syntax.
 - **Stay out of the way:** minimize to a small launcher or close the notepad and reopen it from the toolbar.
@@ -75,10 +77,11 @@ Update the files in the same installation folder, open `chrome://extensions`, an
 | --- | --- |
 | Open the notepad | Click **Quick note** on the page or Webpad's pinned toolbar icon. |
 | Move it | Drag the notepad's header. |
-| Resize it | Drag its bottom-right corner. |
+| Resize it | Drag the grip in its bottom-right corner. |
 | Minimize it | Click the minus button or press **Escape** while focused inside the notepad. The small launcher remains. |
 | Close it | Click the header's **X**. Both the notepad and launcher disappear from that page. |
 | Reopen after closing | Click Webpad's toolbar icon. |
+| Open in the side panel | Click the side-panel button in the header. On protected pages, Webpad's toolbar icon opens the side panel. |
 
 Minimizing or closing the notepad does not delete your notes.
 
@@ -104,11 +107,11 @@ When upgrading an existing single-note installation, your previous note is autom
 
 **Current note** appends the text to the note selected on that webpage, including any unsaved draft. **New note** saves it as a separate note without replacing your existing notes or drafts. Both actions open the notepad in **Edit** mode, even if it was closed.
 
-The submenu appears for text selections on webpages, not in every Chrome menu. If Chrome blocks the floating interface after the selection has been saved, the toolbar shows `!`; hover over it for a message confirming the save. Open Webpad on a supported website to view your notes.
+The submenu appears for text selections on webpages, not in every Chrome menu. If Webpad cannot open on the page, **New note** still saves a separate note and **Current note** appends to the last selected saved note. The toolbar then shows `!`; hover over it for a message confirming the save. Open Webpad on a supported website or in the side panel to view your notes.
 
 ### Preview Markdown
 
-Write Markdown in the editor, click **Preview** to render it, and click **Edit** to return to the unchanged source.
+Write Markdown in the editor, click **Preview** in the note bar beside **+** to render it, and click **Edit** to return to the unchanged source.
 
 For example:
 
@@ -125,6 +128,8 @@ A snippet to copy later.
 ```
 ````
 
+Headings need a space after `#`: `# Title` becomes a heading, but `#Title` stays plain text. Use `**bold**` for bold text and `*italic*` for italics.
+
 Preview follows the selected note and updates when that note changes in another webpage.
 
 Raw HTML is displayed as text, not executed. Images show their alt text without loading external images. Only HTTP, HTTPS, and email links are clickable; links open in a new tab without sending the originating page as a referrer.
@@ -133,7 +138,7 @@ Raw HTML is displayed as text, not executed. Images show their alt text without 
 
 **Copy text** copies the entire selected note's original text in either mode, including any Markdown syntax. It does not copy the formatted preview as rich text.
 
-If clipboard access fails, Webpad switches to **Edit**, selects the text, and shows **Copy manually**. Press **Ctrl+C** on Windows/Linux or **Command+C** on macOS.
+Copying works even when a website blocks clipboard access. If the browser refuses both of Webpad's copy methods, Webpad switches to **Edit**, selects the text, and shows **Copy manually**. Press **Ctrl+C** on Windows/Linux or **Command+C** on macOS.
 
 Notes save automatically. Wait for **Saved on this device** before leaving the page.
 
@@ -158,17 +163,32 @@ Webpad does not scan webpage content. The context-menu action only saves the sel
 | --- | --- |
 | Access to all sites (`<all_urls>`) | Display the floating interface across webpages. |
 | `storage` | Save notes and layout preferences locally. |
-| `scripting` | Open Webpad on demand, including on pages opened before installation. |
+| `scripting` | Add Webpad's page shell on demand, including to pages opened before installation. |
 | `clipboardWrite` | Copy note text to the clipboard. |
 | `contextMenus` | Add **Send to Webpad** with **Current note** and **New note** options to the selection menu. |
+| `sidePanel` | Show your notes in Chrome's side panel. |
 
-The interface uses a closed shadow root to reduce website-style conflicts. It remains an interface embedded in a webpage, not a secure vault for secrets on untrusted sites.
+### How Webpad keeps notes away from websites
+
+Webpad has two parts:
+
+- A small **page shell** runs inside the website. It draws only the launcher, header buttons, and resize grip. It never receives note text, and Chrome denies it access to note storage.
+- The **editor** is an extension page shown in an isolated frame inside the shell, or in the side panel. Note tabs, note text, Markdown preview, and copying live only there. Websites cannot read its contents, and keystrokes, input, and paste events inside it never reach the website.
+
+Additional safeguards:
+
+- Webpad's service worker shares notes only with editors that Webpad itself opened. A webpage that embeds Webpad's editor on its own receives no notes.
+- If page content covers, clips, fades, or filters the notepad, Webpad hides your notes and blocks input until it is fully visible again.
+- If a website blocks embedded extension frames, Webpad offers the side panel instead of opening a less secure editor.
+- If the editor frame is replaced, Webpad discards it and starts a newly verified editor.
+
+A website can still detect that Webpad is open and where it is placed, remove it from the page, move keyboard focus away from it, or draw a convincing imitation of it. If text you type does not appear in Webpad, stop typing: the page may have taken focus. Chrome's side panel cannot be imitated or have its focus taken by websites, so use it for sensitive notes on untrusted sites.
 
 **Removing Webpad removes its saved data.** To keep a backup, use **Copy text** on each note and save the text elsewhere. Downloading or distributing the extension files does not include your saved notes.
 
 ## Supported pages and troubleshooting
 
-Webpad works on regular **HTTP and HTTPS webpages**. Chrome blocks extensions on protected pages such as `chrome://` pages, the Chrome Web Store, other extensions' pages, and its built-in PDF viewer.
+Webpad floats over regular **HTTP and HTTPS webpages**. Chrome blocks extensions from running inside protected pages such as `chrome://` pages, the Chrome Web Store, other extensions' pages, and its built-in PDF viewer. On those pages, Webpad's toolbar icon opens your notes in the side panel.
 
 For local `file://` webpages, enable **Allow access to file URLs** in Webpad's details at `chrome://extensions`. Incognito access is off by default; Chrome lets you enable it in the same details page.
 
@@ -176,9 +196,12 @@ For local `file://` webpages, enable **Allow access to file URLs** in Webpad's d
 | --- | --- |
 | Chrome cannot find the manifest | Select the repository's **`src` folder**, not its root or the ZIP file. |
 | No notepad or launcher | Visit a supported website and click the toolbar icon. Refresh the page if Webpad was just installed or updated. |
-| Toolbar shows `!` | Hover over it for the specific error. If the page is protected, open Webpad on a regular website. |
+| Toolbar shows `!` | Hover over it for the specific error. If Webpad cannot run on the page, open it from the side panel. |
 | Selection action is missing | Select webpage text first. After updating, reload the extension and refresh the page. |
-| Selection was saved but the pad did not open | Read the toolbar tooltip, then open Webpad on a supported website. |
+| Selection was saved but the pad did not open | Read the toolbar tooltip, then open Webpad on a supported website or in the side panel. |
+| Webpad says it can't open securely on this page | The website blocks embedded extension frames. Click **Open in side panel**. |
+| Notes are hidden behind a message that something covers Webpad | Page content is covering, clipping, or fading the notepad. Move Webpad or open it in the side panel. |
+| Headings do not render | Add a space after `#`, for example `# Title`. |
 | Copying fails | Use the selected-text manual-copy fallback. |
 | A note will not save | Keep the page open, copy the draft somewhere safe, then use **Retry**. Storage limits may require freeing space by deleting notes you no longer need. |
 
@@ -190,8 +213,11 @@ PRIVACY.md               Public privacy policy
 screenshots\             Usage screenshots displayed in this README
 src\
     manifest.json        Extension configuration and permissions
-    background.js        Storage operations, toolbar, and context menu
-    content.js           Floating notepad interface
+    background.js        Note storage, editor verification, toolbar, context menu, and side panel
+    content.js           Page shell: launcher and window controls; never handles note text
+    editor.html          Isolated editor page, used in webpages and the side panel
+    editor.css           Editor styles
+    editor.js            Note tabs, editing, Markdown preview, copying, and capture handling
     markdown.js          Markdown-to-DOM rendering
     icons\               Extension icons
     vendor\              Bundled Markdown parser and its license
